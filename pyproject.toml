@@ -1,0 +1,30 @@
+[project]
+name = "cfm"
+version = "0.1.0"
+description = "Cognitive Functions Model: latent communication between specialized neural modules (prototype 0.1)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.51",
+    "accelerate",
+    "pillow",
+    "numpy",
+    "pyyaml",
+    "tensorboard",
+    "scikit-learn",
+    "matplotlib",
+    "tqdm",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["cfm*"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

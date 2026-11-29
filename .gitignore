@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+experiments/*
+!experiments/results.md
+*.pt
+*.safetensors
+*.swp
+*.egg-info/

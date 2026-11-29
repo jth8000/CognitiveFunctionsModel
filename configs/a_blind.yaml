@@ -1,0 +1,9 @@
+# Config A: no image. The Reasoner gets 8 learned slots that are identical for
+# every example. Measures how much can be answered from the question alone.
+name: a_blind
+llm: Qwen/Qwen3-0.6B-Base
+channel: blind
+n_slots: 8
+lr: 3.0e-3
+batch_size: 64
+epochs: 1
