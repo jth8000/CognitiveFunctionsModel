@@ -63,7 +63,7 @@ flowchart LR
 | M0–M3 | Synthetic world, DINOv2 probes, Reasoner harness, blind baseline | DINOv2 layer 4 encodes color, shape and position almost perfectly. Blind baseline 0.35 (= always guessing the most common answer). |
 | M4 | Embedding channel, unsteered | Works only after an *alignment* stage, in which the channel first learns to make the frozen Reasoner describe the scene. Then 8 slots reach 0.77 test accuracy on average (0.62–0.86 across seeds, depending on how well alignment went); with 1–4 slots, accuracy is only ~0.5. |
 | M5 | E2: steering | Steering helps enormously: **1 steered slot (0.90) beats 8 unsteered slots (0.77)**. But the Reasoner's internal state did **not** beat plain word embeddings, a pre-registered "weakened" outcome. A likely ceiling effect: on these questions the words already say what to look at. |
-| M6 | E1: text channel | Running. Hint from a short smoke test, not yet a result: even with perfect text, the 0.6B Reasoner answers spatial-relation questions at chance. That suggests those failures are a Reasoner limit, not a channel limit. |
+| M6 | E1: text channel | Running. |
 | E2b | E2 on questions where words aren't enough | Queued after M6. |
 
 Details, numbers and caveats: [`docs/decisions.md`](docs/decisions.md).
