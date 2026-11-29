@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -65,11 +66,17 @@ class Batch:
 
 
 class Reasoner(nn.Module):
-    def __init__(self, name: str = "Qwen/Qwen3-0.6B-Base", device: str = "cuda", dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, name: str = "Qwen/Qwen3-0.6B-Base", device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
+                 grad_checkpointing: bool = False):  # fmt: skip
         super().__init__()
         self.tok = AutoTokenizer.from_pretrained(name)
         self.lm = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(device).eval()
         self.lm.requires_grad_(False)
+        if grad_checkpointing:
+            # Recompute each layer's activations during backward instead of storing them:
+            # ~30% slower, much less memory. Needed for long slot sequences and the 1.7B model.
+            self.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.lm.model.train()  # HF only checkpoints in train mode; we have no dropout, so this is safe
         self.device, self.dtype = device, dtype
         self.dim: int = self.lm.config.hidden_size
         self.num_layers: int = self.lm.config.num_hidden_layers
@@ -156,21 +163,42 @@ class Reasoner(nn.Module):
 
     # ------------------------------------------------------------ answering
 
-    def answer_logits(self, batch: Batch, slots: torch.Tensor | None = None) -> torch.Tensor:
-        """(N, vocab) logits predicting each scored answer token."""
+    def _answer_hidden(self, batch: Batch, slots: torch.Tensor | None) -> torch.Tensor:
+        """(N, D) final hidden states at the positions that predict each scored answer token."""
         emb = self._embed_with_slots(batch, slots)
         h = self.lm.model(inputs_embeds=emb, attention_mask=batch.attention_mask).last_hidden_state
-        # The output at position t-1 predicts token t. Only compute logits where we need them
-        # (the full vocabulary is 151k, so logits for every position would be huge).
-        return self.lm.lm_head(h[batch.tgt_b, batch.tgt_t - 1]).float()
+        # The output at position t-1 predicts token t. Only these positions get logits
+        # (the vocabulary is 151k, so logits for every position would be huge).
+        return h[batch.tgt_b, batch.tgt_t - 1]
 
-    def answer_loss(self, batch: Batch, slots: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Mean cross-entropy over answer tokens, and per-example exact match (bool, (B,))."""
-        logits = self.answer_logits(batch, slots)
-        loss = F.cross_entropy(logits, batch.tgt_ids)
-        wrong = (logits.argmax(-1) != batch.tgt_ids).float()
-        n_wrong = torch.zeros(batch.n, device=wrong.device).index_add(0, batch.tgt_b, wrong)
-        return loss, n_wrong == 0
+    def answer_logits(self, batch: Batch, slots: torch.Tensor | None = None) -> torch.Tensor:
+        """(N, vocab) logits predicting each scored answer token. For small batches/checks."""
+        return self.lm.lm_head(self._answer_hidden(batch, slots)).float()
+
+    def _chunk_loss(self, h: torch.Tensor, tgt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self.lm.lm_head(h).float()
+        return F.cross_entropy(logits, tgt, reduction="sum"), logits.argmax(-1) != tgt
+
+    def answer_loss(self, batch: Batch, slots: torch.Tensor | None = None, chunk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mean cross-entropy over answer tokens, and per-example exact match (bool, (B,)).
+
+        Logits are computed `chunk` positions at a time and recomputed during the
+        backward pass (checkpointing), so long answers (scene descriptions: ~35 tokens
+        x 64 examples x 151k vocab) never need the full logit table in memory at once.
+        """
+        h = self._answer_hidden(batch, slots)
+        total, wrong = h.new_zeros((), dtype=torch.float32), []
+        for i in range(0, h.shape[0], chunk):
+            hc, tc = h[i : i + chunk], batch.tgt_ids[i : i + chunk]
+            if torch.is_grad_enabled() and hc.requires_grad:
+                loss_c, wrong_c = torch.utils.checkpoint.checkpoint(self._chunk_loss, hc, tc, use_reentrant=False)
+            else:
+                loss_c, wrong_c = self._chunk_loss(hc, tc)
+            total = total + loss_c
+            wrong.append(wrong_c)
+        wrong_t = torch.cat(wrong).float()
+        n_wrong = torch.zeros(batch.n, device=wrong_t.device).index_add(0, batch.tgt_b, wrong_t)
+        return total / h.shape[0], n_wrong == 0
 
     @torch.no_grad()
     def generate(
@@ -181,18 +209,24 @@ class Reasoner(nn.Module):
         Returns (text, finished, token_ids). finished=False means it hit max_new
         without emitting a newline, which counts as a wrong answer.
         """
-        n_slots = 0 if slots is None else slots.shape[-2]
-        batch = self.build_batch([question], None, n_slots, None if context is None else [context])
-        emb = self._embed_with_slots(batch, None if slots is None else slots.reshape(1, n_slots, self.dim))
-        out = self.lm(inputs_embeds=emb, use_cache=True)
-        generated: list[int] = []
-        for _ in range(max_new):
-            nxt = out.logits[0, -1].argmax().item()
-            generated.append(nxt)
-            if "\n" in self.tok.decode(generated):
-                return self.tok.decode(generated).split("\n")[0].strip(), True, generated
-            out = self.lm(inputs_embeds=self.embed(torch.tensor([[nxt]], device=self.device)), cache=out.cache, use_cache=True)
-        return self.tok.decode(generated).strip(), False, generated
+        was_training = self.lm.model.training
+        self.lm.model.eval()  # gradient checkpointing (train mode) would disable the KV cache
+        try:
+            n_slots = 0 if slots is None else slots.shape[-2]
+            batch = self.build_batch([question], None, n_slots, None if context is None else [context])
+            emb = self._embed_with_slots(batch, None if slots is None else slots.reshape(1, n_slots, self.dim))
+            out = self.lm(inputs_embeds=emb, use_cache=True)
+            generated: list[int] = []
+            for _ in range(max_new):
+                nxt = out.logits[0, -1].argmax().item()
+                generated.append(nxt)
+                if "\n" in self.tok.decode(generated):
+                    return self.tok.decode(generated).split("\n")[0].strip(), True, generated
+                nxt_emb = self.embed(torch.tensor([[nxt]], device=self.device))
+                out = self.lm(inputs_embeds=nxt_emb, cache=out.cache, use_cache=True)
+            return self.tok.decode(generated).strip(), False, generated
+        finally:
+            self.lm.model.train(was_training)
 
     # ------------------------------------------------------------ reading internal state
 

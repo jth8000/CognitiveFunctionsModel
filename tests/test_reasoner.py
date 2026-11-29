@@ -92,3 +92,18 @@ def test_prompt_states_layer0_is_input_embeddings(r):
     assert torch.allclose(iv[0].float(), intent.tokens.to(r.dtype).float())
     n_q = len(r.encode("Question: Is there a red square?"))
     assert q_mask[0].sum().item() == n_q
+
+
+def test_chunked_loss_matches_unchunked(r):
+    torch.manual_seed(1)
+    slots = torch.nn.Parameter(torch.randn(len(QS), 2, r.dim, device=r.device) * r.embed_rms)
+    b = r.build_batch([q for q, _ in QS], [a for _, a in QS], n_slots=2)
+    full_loss, full_em = r.answer_loss(b, slots, chunk=10_000)
+    full_loss.backward()
+    g_full = slots.grad.clone()
+    slots.grad = None
+    small_loss, small_em = r.answer_loss(b, slots, chunk=3)
+    small_loss.backward()
+    assert torch.allclose(full_loss, small_loss, rtol=1e-3)
+    assert torch.equal(full_em, small_em)
+    assert torch.allclose(g_full, slots.grad, rtol=1e-2, atol=1e-6)

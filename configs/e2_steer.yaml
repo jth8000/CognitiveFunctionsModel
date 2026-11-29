@@ -1,0 +1,11 @@
+# E2 (M5): steered latent channel. Each run starts from the aligned Visualizer of the matching
+# unsteered protocol (same K, same seed: experiments/align_k{K}_s{seed}), adds a zero-initialized
+# steering module, and trains 3 QA epochs. So the steering sources (none / words / hidden / intent)
+# differ only in steering. The rest of the protocol is inherited from c_latent.yaml.
+base: configs/c_latent.yaml
+name: e2_intent_L14_k2_s0
+steer: intent  # none | words | hidden | intent
+steer_layer: 14
+n_intent: 4
+steer_hidden: 512
+init_from: experiments/align_k2_s0/channel_aligned.pt

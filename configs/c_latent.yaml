@@ -1,0 +1,17 @@
+# Latent channel, not steered (the LLaVA/BLIP-2-like cell of the 2x2 grid).
+# Frozen DINOv2 layer-4 patches -> Resampler (K learned queries) -> projection -> K slots.
+# Protocol (docs/decisions.md, M4): 10 epochs of scene-description alignment, then 3 epochs of QA.
+name: c_latent_k8
+llm: Qwen/Qwen3-0.6B-Base
+channel: latent
+n_slots: 8
+features: dinov2-small_L4
+d_shared: 256
+resampler_layers: 2
+heads: 4
+lr: 1.0e-3
+weight_decay: 0.01
+batch_size: 64
+align_epochs: 10
+epochs: 3
+warmup_steps: 100

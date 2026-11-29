@@ -37,3 +37,36 @@ def test_forward_shapes(enc):
     assert set(hs) == {0, 6, 12}
     assert hs[12].shape == (2, 257, 384)
     assert not any(p.requires_grad for p in enc.model.parameters())
+
+
+def test_resampler_and_projection_shapes_and_scale():
+    from cfm.comms.projection import ToReasoner
+    from cfm.visualizer.resampler import Resampler
+
+    res = Resampler(384, 256, n_queries=3)
+    msg = res(torch.randn(5, 256, 384))
+    assert msg.shape == (5, 3, 256)
+    steered = res(torch.randn(5, 256, 384), steer=torch.randn(5, 1, 256))
+    assert steered.shape == (5, 3, 256)
+    proj = ToReasoner(256, 1024, embed_rms=0.03)
+    out = proj(msg)
+    assert out.shape == (5, 3, 1024)
+    rms = out.pow(2).mean(-1).sqrt()
+    assert torch.allclose(rms, torch.full_like(rms, 0.03), rtol=1e-3), "slots must start at token-embedding scale"
+
+
+def test_feature_store_shuffle_never_returns_own_image():
+    from pathlib import Path
+
+    from cfm.visualizer.features import FeatureStore
+
+    root = Path("data/shapes_v1")
+    if not (root / "features" / "dinov2-small_L4" / "val.pt").exists():
+        pytest.skip("features not cached")
+    fs = FeatureStore(root, device="cpu")
+    ids = ["val_000000", "val_000001", "val_000001", "val_000999"]
+    own, shuf = fs.get(ids), fs.get(ids, shuffle=True)
+    assert own.shape == (4, 256, 384)
+    for i in range(len(ids)):
+        assert not torch.equal(own[i], shuf[i])
+    assert torch.equal(own[1], own[2]) and torch.equal(shuf[1], shuf[2]), "deterministic"
