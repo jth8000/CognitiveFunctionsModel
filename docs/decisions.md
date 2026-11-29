@@ -83,3 +83,41 @@ Written **before** any training run. Changes after results come in must be logge
   - **Grid.** 4 sources × K ∈ {1, 2, 4, 8} × seeds {0, 1, 2}. K ≤ 2 runs first, because the E2 criterion is about B ≤ 2 (`scripts/m5_sweep.py`).
   - **Control.** Shuffled intention: same image and question, but steering computed from another example's question.
   - **Qwen3-1.7B confirmation** comes after the 0.6B grid. It needs its own alignment runs, so check in first.
+- **2026-11-29 — M5 result: E2 on Qwen3-0.6B (62 runs, all succeeded). Verdict by the pre-registered criteria: "E2 weakened".** Figure: `experiments/m5_e2/accuracy_vs_k.png` (`scripts/plot_e2.py`).
+
+  - **Layer choice** (val accuracy, K=2, seed 0): hidden {L7 0.932, L14 0.871, L21 0.901, L28 0.919} → L7; intent {L7 0.920, L14 0.946, L21 0.905, L28 0.912} → L14. These one-seed differences (0.01–0.06) are about the size of the seed spread measured later, so the layer is only weakly determined.
+
+  - **Test accuracy**, mean ± half-spread over 3 seeds (heldout in parentheses):
+
+    | source | K=1 | K=2 | K=4 | K=8 |
+    |---|---|---|---|---|
+    | none | 0.488±0.006 (0.491) | 0.524±0.020 (0.508) | 0.554±0.076 (0.539) | 0.765±0.119 (0.761) |
+    | words | 0.907±0.002 (0.799) | 0.911±0.002 (0.770) | 0.903±0.009 (0.758) | 0.900±0.034 (0.881) |
+    | hidden L7 | 0.877±0.018 (0.719) | 0.903±0.029 (0.792) | 0.837±0.084 (0.757) | 0.840±0.027 (0.835) |
+    | intent L14 | 0.900±0.004 (0.668) | 0.916±0.026 (0.773) | 0.852±0.063 (0.771) | 0.860±0.052 (0.850) |
+
+  - **Criteria at B ≤ 2:**
+    - Intent beats none by 0.39–0.41 on test and 0.18–0.27 on heldout, far beyond the spreads.
+    - Intent does **not** beat words. Test: K=1 0.900 vs 0.907; K=2 0.916 vs 0.911, a gap of 0.005 against an intent spread of 0.052. Heldout: K=1 0.668 vs 0.799 (words ahead); K=2 0.773 vs 0.770.
+    - The result is therefore "weakened": in this setup, the LLM's internal state adds nothing over the question's words. Hidden ≈ intent as well.
+
+  - **Controls pass:**
+    - Shuffled image gives 0.33–0.35, the blind level.
+    - Shuffled intention gives 0.27–0.49, at or below blind for K ≤ 2: steering from the wrong question actively misdirects the Visualizer.
+
+  - **Caveat: a ceiling effect limits what this test could show.** At K ≤ 2, every steered source is already at ≥0.99 on 5 of the 7 question types (exist, color, position, shape, size): for those, the words alone fully specify what to look at. All remaining errors are in count (0.80–0.86) and relation (~0.5–0.6, near chance even at K=8). So intent could only have won on those two types, and their failures may be limits of the 0.6B Reasoner rather than of the message. M6's B-oracle will show whether Qwen3-0.6B can answer relation questions even from perfect text. A fair second test of E2 needs questions where *what to look for* has to be inferred rather than read off the words. Examples: world knowledge ("anything the color of a banana?"), negation, superlatives, multi-hop references.
+
+  - **Other observations:**
+    - **Steering beats extra slots.** One steered slot (0.90) beats eight unsteered slots (0.765).
+    - **Steered runs lose more on heldout**, especially at small K: test→heldout drops by 0.10–0.23, while unsteered runs drop by ~0. At K=1, intent heldout *count* is 0.13 vs 0.66 unsteered. Hypothesis: steering for a never-seen word combination ("yellow star") is out of distribution. A mean of word embeddings is additive, so it degrades least at K=1. Check in M7 by splitting heldout accuracy by whether the question names a held-out combo.
+    - **Unsteered accuracy follows alignment quality**, which varies with the seed. Exact-description rates and the matching QA scores:
+
+      | K | exact descriptions (seeds 0/1/2) | QA test |
+      |---|---|---|
+      | 4 | 0.38 / 0.58 / 0.65 | 0.50 / 0.51 / 0.65 |
+      | 8 | 0.89 / 0.87 / 0.69 | 0.86 / 0.82 / 0.62 |
+
+      Steered runs are mostly insensitive to it.
+    - **Steered hidden/intent are lower at K=4/8 than at K ≤ 2** (position 0.70–0.87 vs 0.99), with larger seed spread. Not understood yet.
+    - **Resumed vs continuous runs:** the "none" cell (fresh optimizer from the aligned checkpoint) matched the continuous M4 runs within 0.01 at K = 1, 2, 4, but scored 0.859 vs 0.750 at K=8. All E2 cells share the resumed path, so the comparisons stand. Absolute unsteered numbers depend somewhat on the optimizer path.
+    - **Scoring:** over 54 runs, greedy-generation EM minus one-pass EM is −0.001 on average (range ±0.025 on 200-example checks; agreement 0.93–1.0). Disagreements are symmetric bf16 near-ties, not a bias, so fp32 logits aren't needed for comparisons.
