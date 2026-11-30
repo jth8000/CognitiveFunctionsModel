@@ -4,7 +4,8 @@
   the B-oracle baseline: the best a text channel could possibly do.
 - focused_description: the objects relevant to the question first, then the rest.
   This is the "steered" text channel, like a tool call that's told what to look for.
-- truncate_words: applies the message budget.
+- truncate_objects: applies the message budget (B slots -> the first B object
+  phrases; one phrase is ~5 words / ~7 tokens).
 """
 
 from __future__ import annotations
@@ -13,12 +14,15 @@ from .questions import matches, resolve
 from .scene import Obj, Scene
 
 
+SEP = "; "  # between object phrases
+
+
 def object_phrase(o: Obj) -> str:
     return f"{o.position}: {o.size} {o.color} {o.shape}"
 
 
 def full_description(scene: Scene) -> str:
-    return "; ".join(object_phrase(o) for o in scene.reading_order())
+    return SEP.join(object_phrase(o) for o in scene.reading_order())
 
 
 def relevant_objects(program: dict, scene: Scene) -> list[Obj]:
@@ -41,8 +45,13 @@ def relevant_objects(program: dict, scene: Scene) -> list[Obj]:
 def focused_description(program: dict, scene: Scene) -> str:
     rel = relevant_objects(program, scene)
     rest = [o for o in scene.reading_order() if o not in rel]
-    return "; ".join(object_phrase(o) for o in rel + rest)
+    return SEP.join(object_phrase(o) for o in rel + rest)
 
 
 def truncate_words(text: str, n_words: int) -> str:
     return " ".join(text.split()[:n_words])
+
+
+def truncate_objects(text: str, n_objects: int) -> str:
+    """Keep the first n_objects phrases (n_objects <= 0: keep everything)."""
+    return text if n_objects <= 0 else SEP.join(text.split(SEP)[:n_objects])

@@ -1,0 +1,10 @@
+# M6 (E1): the focused describer, the Visualizer half of the "steered text" cell.
+# Starts from the aligned K=8 Visualizer (align_k8_s{seed}) and learns, given the question, to make frozen Qwen
+# write the focused description (the objects the question is about first). It gets the same training budget
+# as the QA stage of the latent runs: 3 epochs over the 100k training questions.
+base: configs/c_latent.yaml
+name: describer_focused_s0
+n_slots: 8
+train_task: focus_describe
+grad_checkpointing: true  # question prompt + ~40-token description: too long for 12 GB without it
+init_from: experiments/align_k8_s0/channel_aligned.pt

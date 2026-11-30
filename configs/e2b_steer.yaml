@@ -1,0 +1,11 @@
+# E2b: the E2 steering comparison on questions where the target has to be understood, not read off the
+# words (cfm/world/questions_e2b.py). Same protocol as M5: shared aligned Visualizer per K and seed,
+# zero-initialized steering, 3 QA epochs. Layers fixed to M5's choice (hidden L7, intent L14); K in {1, 2}.
+base: configs/e2_steer.yaml
+name: e2b_intent_L14_k1_s0
+questions: e2b_questions
+final_splits: [val, test]
+steer: intent
+steer_layer: 14
+n_slots: 1
+init_from: experiments/align_k1_s0/channel_aligned.pt

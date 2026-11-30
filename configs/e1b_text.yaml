@@ -1,0 +1,11 @@
+# E1b, text cells: as M6's readers (oracle text in training; oracle and describer text at evaluation),
+# plus LoRA on the Reasoner. The describers are M6's, unchanged.
+base: configs/b_text.yaml
+name: e1b_text_generic_s0
+text: generic
+describer_texts: experiments/describer_generic_s0/descriptions
+# Reasoner adapter (identical in every E1b config; see configs/e1b_lora.yaml):
+lora_rank: 16
+lora_alpha: 32
+lora_lr: 2.0e-4
+lora_warmup: 100

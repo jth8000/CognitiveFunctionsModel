@@ -1,7 +1,7 @@
 """One training loop for every experiment, driven by a YAML config.
 
-Only the channel's parameters (and later the intention tokens and steering)
-are trained. The LLM and DINOv2 stay frozen. The loss is the cross-entropy on
+Only the channel's parameters (incl. intention tokens and steering) are
+trained. The LLM and DINOv2 stay frozen. The loss is the cross-entropy on
 answer tokens.
 
 Usage:
@@ -25,6 +25,7 @@ import yaml
 from torch.utils.tensorboard import SummaryWriter
 
 from cfm.comms.channels import BlindChannel, LatentChannel, PatchChannel
+from cfm.comms.text import TextMessages, focus_examples, shuffle_contexts
 from cfm.evaluate import format_summary, majority_baseline, summarize
 from cfm.reasoner.model import Reasoner
 from cfm.visualizer.features import FeatureStore
@@ -57,6 +58,18 @@ class Config:
     steer_layer: int = 14  # LLM layer read for hidden/intent (0 = input embeddings, 28 = last)
     n_intent: int = 4  # number of learned intention tokens
     steer_hidden: int = 512
+    # text channel (M6, E1): the Reasoner also reads "Description: <text>" (cfm/comms/text.py)
+    text: str = "none"  # none | generic | focused
+    text_budgets: tuple[int, ...] = (1, 2, 4, 8, 0)  # objects per message, sampled per training example; 0 = all
+    describer_texts: str | None = None  # dir of describer outputs ({split}.json), evaluated alongside oracle text
+    train_task: str = "qa"  # qa | focus_describe (train the focused describer instead of answering)
+    questions: str = "questions"  # question set: questions (shapes_v1) | e2b_questions (E2b, same images)
+    # adaptable Reasoner (E1b): LoRA rank (0 = frozen). Trained in the QA stage only, with its own learning
+    # rate and schedule (warmup + cosine over the QA steps), identical for every channel type.
+    lora_rank: int = 0
+    lora_alpha: float = 32.0
+    lora_lr: float = 2e-4
+    lora_warmup: int = 100  # LoRA's own warmup, so its schedule is identical whatever the channel config says
     # optimization
     lr: float = 3e-3
     weight_decay: float = 0.0
@@ -82,16 +95,17 @@ class Config:
     @classmethod
     def load(cls, path: str, overrides: list[str]) -> Config:
         d = yaml.safe_load(Path(path).read_text())
-        if "base" in d:  # inherit another config's values (path relative to the working directory)
+        while "base" in d:  # inherit another config's values (path relative to the working directory)
             base = yaml.safe_load(Path(d.pop("base")).read_text())
-            d = {**base, **d}
+            d = {**base, **d}  # a base may itself have a base; the loop resolves the chain
         names = {f.name for f in dataclasses.fields(cls)}
         for kv in overrides:
             k, v = kv.split("=", 1)
             assert k in names, f"unknown config key {k!r}"
             d[k] = yaml.safe_load(v)
-        if "final_splits" in d:
-            d["final_splits"] = tuple(d["final_splits"])
+        for k in ("final_splits", "text_budgets"):
+            if k in d:
+                d[k] = tuple(d[k])
         return cls(**d)
 
 
@@ -132,7 +146,9 @@ class Setup:
             return self.channel(examples, feats, **kw)
 
     def run(self, examples: list[dict], shuffle_images: bool = False, shuffle_intent: bool = False):
-        batch = self.reasoner.build_batch([e["question"] for e in examples], [e["answer"] for e in examples], self.n_slots)
+        contexts = [e["context"] for e in examples] if "context" in examples[0] else None
+        batch = self.reasoner.build_batch([e["question"] for e in examples], [e["answer"] for e in examples],
+                                          self.n_slots, contexts)  # fmt: skip
         return self.reasoner.answer_loss(batch, self.slots(examples, shuffle_images, shuffle_intent))
 
 
@@ -162,7 +178,7 @@ def check_generation_agreement(s: Setup, examples: list[dict]) -> dict:
     slots = s.slots(examples)
     gen = []
     for i, e in enumerate(examples):
-        text, finished, _ = s.reasoner.generate(e["question"], slots[i] if s.n_slots else None)
+        text, finished, _ = s.reasoner.generate(e["question"], slots[i] if s.n_slots else None, e.get("context"))
         gen.append(finished and text == e["answer"])
     s.channel.train()
     one = em.tolist()
@@ -208,6 +224,29 @@ def report_alignment(s: Setup, val_describe: list[dict]) -> dict:
     return {"val_describe_loss": dloss, "val_describe_exact": dsum["by_type"]["describe"]}
 
 
+def final_eval_text(s: Setup, cfg: Config, msgs: TextMessages, all_train: list[dict], metrics: dict) -> None:
+    """Every split x source (oracle, describer) x budget. metrics["splits"][split] holds the oracle text
+    with no budget limit (B-oracle), with a shuffled-description control."""
+    sources = ["oracle"] + (["describer"] if cfg.describer_texts else [])
+    budgets = sorted(set(cfg.text_budgets) | {0}, key=lambda b: b or 1_000)
+    metrics["text"] = {src: {str(b): {} for b in budgets} for src in sources}
+    root = Path(cfg.data_root)
+    for split in cfg.final_splits:
+        qs = load_questions(split, root, cfg.questions)
+        for src in sources:
+            for b in budgets:
+                summ, vloss = evaluate(s, msgs.attach(qs, b, src))
+                summ["loss"] = vloss
+                metrics["text"][src][str(b)][split] = summ
+                print(format_summary(f"{split:<8s}{src:>10s} B={b or 'all'}", summ), flush=True)
+        full = dict(metrics["text"]["oracle"]["0"][split])
+        full["majority_baseline"] = majority_baseline(all_train, qs)["overall"]
+        shuf, _ = evaluate(s, shuffle_contexts(msgs.attach(qs, 0)))
+        full["shuffled_text"] = shuf
+        print(format_summary(f"{split:<8s}  shuffled descriptions", shuf), flush=True)
+        metrics["splits"][split] = full
+
+
 def train(cfg: Config) -> dict:
     seed_everything(cfg.seed)
     out = Path(cfg.out_dir) / cfg.name
@@ -216,6 +255,7 @@ def train(cfg: Config) -> dict:
     root = Path(cfg.data_root)
 
     reasoner = Reasoner(cfg.llm, grad_checkpointing=cfg.grad_checkpointing)
+    lora_params = reasoner.enable_lora(cfg.lora_rank, cfg.lora_alpha) if cfg.lora_rank else []
     channel = build_channel(cfg, reasoner).to(reasoner.device)
     if cfg.init_from:
         load_aligned(cfg, channel)
@@ -223,12 +263,23 @@ def train(cfg: Config) -> dict:
     s = Setup(reasoner, channel, store, cfg.n_slots)
     params = [p for p in channel.parameters() if p.requires_grad]
     n_steer = sum(p.numel() for n, p in channel.named_parameters() if n.startswith(("steer_source.", "steering.")))
-    print(f"trainable parameters: {sum(p.numel() for p in params):,} (steering: {n_steer:,})")
+    print(f"trainable parameters: {sum(p.numel() for p in params):,} (steering: {n_steer:,})"
+          + (f" + Reasoner LoRA {sum(p.numel() for p in lora_params):,}" if lora_params else ""))  # fmt: skip
 
-    all_train = load_questions("train", root)
+    all_train = load_questions("train", root, cfg.questions)
     train_qs = all_train[: cfg.train_max] if cfg.train_max else all_train
     rng = random.Random(cfg.seed)
-    val_probe = rng.sample(load_questions("val", root), cfg.eval_max)
+    val_probe = rng.sample(load_questions("val", root, cfg.questions), cfg.eval_max)
+    if cfg.train_task == "focus_describe":
+        scenes = {**load_scenes("train", root), **load_scenes("val", root)}
+        train_qs, val_probe = focus_examples(train_qs, scenes), focus_examples(val_probe, scenes)
+    else:
+        assert cfg.train_task == "qa", cfg.train_task
+    msgs = TextMessages(cfg.text, root) if cfg.text != "none" else None
+    if msgs:
+        if cfg.describer_texts:
+            msgs.load_written(Path(cfg.describer_texts), cfg.final_splits)
+        val_probe = msgs.attach(val_probe, [rng.choice(cfg.text_budgets) for _ in val_probe])
 
     steps_per_epoch = math.ceil(len(train_qs) / cfg.batch_size)
     qa_steps = max(1, round(steps_per_epoch * cfg.epochs))
@@ -250,8 +301,15 @@ def train(cfg: Config) -> dict:
         f = lr_at(start + i, total, cfg.warmup_steps)
         return f * min(1.0, (i + 1) / cfg.warmup_steps) if start else f  # fresh optimizer: warm up again
 
-    opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor)
+    def lora_factor(i: int) -> float:  # LoRA adapts in the QA stage only, on the same schedule in every run
+        q = start + i - align_steps
+        return 0.0 if q < 0 else lr_at(q, qa_steps, cfg.lora_warmup)
+
+    groups = [{"params": params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
+    if lora_params:
+        groups.append({"params": lora_params, "lr": cfg.lora_lr, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(groups)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, [lr_factor, lora_factor][: len(groups)])
     tb = SummaryWriter(out / "tb")
 
     step, t0, run_loss, run_em = start, time.time(), 0.0, 0.0
@@ -268,10 +326,14 @@ def train(cfg: Config) -> dict:
             order = (align_qs if step < align_steps else train_qs)[:]
             rng.shuffle(order)
         chunk, order = order[: cfg.batch_size], order[cfg.batch_size :]
+        if msgs and step >= align_steps:
+            chunk = msgs.attach(chunk, [rng.choice(cfg.text_budgets) for _ in chunk])
         loss, em = s.run(chunk)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
+        if lora_params:
+            torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
         opt.step()
         sched.step()
         step += 1
@@ -282,6 +344,8 @@ def train(cfg: Config) -> dict:
             tb.add_scalar("train/loss", run_loss, step)
             tb.add_scalar("train/exact_match", run_em, step)
             tb.add_scalar("train/lr", sched.get_last_lr()[0], step)
+            if lora_params:
+                tb.add_scalar("train/lora_lr", sched.get_last_lr()[1], step)
         if step % cfg.eval_every == 0 or step == total:
             summ, vloss = evaluate(s, val_probe)
             tb.add_scalar("val/loss", vloss, step)
@@ -290,7 +354,8 @@ def train(cfg: Config) -> dict:
                   f"val loss {vloss:.3f} em {summ['overall']:.3f}  ({time.time() - t0:.0f}s)", flush=True)  # fmt: skip
 
     metrics: dict = {"config": dataclasses.asdict(cfg), "trainable_params": sum(p.numel() for p in params),
-                     "steering_params": n_steer, "steps": total, "align_steps": align_steps,
+                     "steering_params": n_steer, "lora_params": sum(p.numel() for p in lora_params),
+                     "steps": total, "align_steps": align_steps,
                      "alignment": alignment, "splits": {}}  # fmt: skip
     if cfg.stop_after_align:
         metrics["train_seconds"] = time.time() - t0
@@ -300,14 +365,25 @@ def train(cfg: Config) -> dict:
         return metrics
 
     torch.save({k: v.cpu() for k, v in channel.state_dict().items()}, out / "channel.pt")
+    if lora_params:
+        torch.save(reasoner.lora_state_dict(), out / "lora.pt")
     metrics["train_seconds"] = time.time() - t0
+    if cfg.train_task == "focus_describe":
+        summ, vloss = evaluate(s, val_probe)
+        metrics["focus_describe_val"] = {"exact": summ["overall"], "loss": vloss}
+        print(f"focused describer: exact focused descriptions on {len(val_probe)} val questions {summ['overall']:.3f}")
+        (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+        tb.close()
+        return metrics
     agreement = check_generation_agreement(s, val_probe[:200])
     metrics["generation_check"] = agreement
     print(f"generation check on 200 val examples: one-pass EM {agreement['one_pass_em']:.3f}, "
           f"greedy-generation EM {agreement['generation_em']:.3f}, agree {agreement['agree']:.3f}")  # fmt: skip
     print("\nfinal evaluation (exact match):")
-    for split in cfg.final_splits:
-        qs = train_qs if split == "train" else load_questions(split, root)
+    if msgs:
+        final_eval_text(s, cfg, msgs, all_train, metrics)
+    for split in cfg.final_splits if not msgs else ():
+        qs = train_qs if split == "train" else load_questions(split, root, cfg.questions)
         summ, vloss = evaluate(s, qs)
         summ["loss"] = vloss
         summ["majority_baseline"] = majority_baseline(all_train, qs)["overall"]

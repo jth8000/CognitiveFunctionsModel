@@ -63,8 +63,9 @@ flowchart LR
 | M0–M3 | Synthetic world, DINOv2 probes, Reasoner harness, blind baseline | DINOv2 layer 4 encodes color, shape and position almost perfectly. Blind baseline 0.35 (= always guessing the most common answer). |
 | M4 | Embedding channel, unsteered | Works only after an *alignment* stage, in which the channel first learns to make the frozen Reasoner describe the scene. Then 8 slots reach 0.77 test accuracy on average (0.62–0.86 across seeds, depending on how well alignment went); with 1–4 slots, accuracy is only ~0.5. |
 | M5 | E2: steering | Steering helps enormously: **1 steered slot (0.90) beats 8 unsteered slots (0.77)**. But the Reasoner's internal state did **not** beat plain word embeddings, a pre-registered "weakened" outcome. A likely ceiling effect: on these questions the words already say what to look at. |
-| M6 | E1: text channel | Running. |
-| E2b | E2 on questions where words aren't enough | Queued after M6. |
+| M6 | E1: text channel | With a frozen Reasoner, **text wins or ties**. Unsteered: written descriptions beat embeddings, e.g. 2 slots 0.63 vs 0.52, 8 slots 0.92 vs 0.77. Steered: 1 embedding slot (0.91) is ahead of a learned question-aware describer's 1 phrase (0.76) on test, in every seed but not by the pre-registered margin, and it loses that lead on held-out combinations. A perfect question-aware description would beat it (0.97 vs 0.91 at 2 slots). Text decoded from the Visualizer's own slots answers better than the slots themselves (0.92 vs 0.77 at 8 slots): the information is there, but the frozen Reasoner reasons better over words. Embeddings do win on counting at 1–2 slots. |
+| E2b | E2 on questions where words aren't enough | Running. |
+| E1b | E1 again, with an adaptable Reasoner (identical LoRA in every condition) | Queued after E2b. Tests whether text's lead comes from the Reasoner being frozen and native to text. |
 
 Details, numbers and caveats: [`docs/decisions.md`](docs/decisions.md).
 
@@ -102,6 +103,7 @@ Run outputs (checkpoints, metrics, TensorBoard logs) go to `experiments/`, which
 
 Planned for 0.2 and later, once 0.1's questions are answered:
 - **Multi-round exchange:** the Reasoner looks, updates its intention, and looks again.
+- **Text and embeddings together:** the Visualizer sends a short description ("thinking aloud") alongside embedding slots (a "subconscious" signal). M6 suggests the two are complementary: text did better on spatial relations and unseen combinations, while embeddings did better on counting with 1–2 slots.
 - **A Rememberer:** stores Visualizer messages and replays them later, a test of whether the learned channel works as a reusable "common language".
 - **Real images.**
 - **An action system.**

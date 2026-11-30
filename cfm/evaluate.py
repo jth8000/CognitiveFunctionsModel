@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from cfm.world.questions import QUESTION_TYPES
-
 
 def summarize(examples: list[dict], correct: list[bool]) -> dict:
     """Exact-match accuracy overall and per question type.
@@ -25,9 +23,15 @@ def summarize(examples: list[dict], correct: list[bool]) -> dict:
 
 
 def majority_baseline(train: list[dict], examples: list[dict]) -> dict:
-    """Always answer the most common training answer for that question type."""
-    common = {t: Counter(q["answer"] for q in train if q["type"] == t).most_common(1)[0][0] for t in QUESTION_TYPES}
-    return summarize(examples, [q["answer"] == common[q["type"]] for q in examples])
+    """Always answer the most common training answer for that question type.
+
+    Evaluation-only types (E2b's "*_new": unseen referents) use their base type's answer.
+    """
+    by_type: dict[str, Counter] = defaultdict(Counter)
+    for q in train:
+        by_type[q["type"]][q["answer"]] += 1
+    common = {t: c.most_common(1)[0][0] for t, c in by_type.items()}
+    return summarize(examples, [q["answer"] == common[q["type"].removesuffix("_new")] for q in examples])
 
 
 def format_summary(name: str, s: dict) -> str:

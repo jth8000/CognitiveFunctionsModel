@@ -37,6 +37,8 @@ import torch.utils.checkpoint
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from cfm.reasoner.lora import add_lora, lora_state_dict
+
 SLOT = -1  # placeholder id inside our token lists, replaced by a vector before the forward pass
 
 
@@ -85,6 +87,15 @@ class Reasoner(nn.Module):
         # Typical size of a real token embedding; adapters scale their outputs to match.
         self.embed_rms: float = self.embed.weight.float().pow(2).mean().sqrt().item()
 
+    def enable_lora(self, r: int, alpha: float) -> list[nn.Parameter]:
+        """Make the Reasoner adaptable (E1b): LoRA on every attention/MLP projection. Returns the new
+        trainable parameters; everything else stays frozen. Embeddings and the output layer are untouched."""
+        self.lora_params = add_lora(self.lm.model, r, alpha)
+        return self.lora_params
+
+    def lora_state_dict(self) -> dict[str, torch.Tensor]:
+        return lora_state_dict(self.lm)
+
     @property
     def embed(self) -> nn.Embedding:
         return self.lm.get_input_embeddings()
@@ -98,26 +109,12 @@ class Reasoner(nn.Module):
 
     # ------------------------------------------------------------ batches
 
-    def build_batch(
-        self,
-        questions: list[str],
-        answers: list[str] | None,
-        n_slots: int,
-        contexts: list[str] | None = None,
-        answer_ids: list[list[int]] | None = None,
-    ) -> Batch:
-        """Token layout for each example.
-
-        n_slots > 0:  "Image:" + slots + question + answer
-        contexts:     "Description: <text>" + question + answer   (text channel, E1)
-        answers=None: no answer tokens (for generation).
-        answer_ids:   score these exact answer tokens instead of tokenizing `answers`.
-        """
+    def _sequences(self, questions, answers, n_slots, contexts=None, answer_ids=None):
         seqs, tgts = [], []
         for i, q in enumerate(questions):
             seq: list[int] = []
             if contexts is not None:
-                seq += self.encode(f"Description: {contexts[i]}")
+                seq += self.encode(f"Description: {contexts[i]}\n")
             if n_slots > 0:
                 seq += self.encode("Image:") + [SLOT] * n_slots
             seq += self.encode(question_block(q))
@@ -127,21 +124,43 @@ class Reasoner(nn.Module):
                 ans = self.encode(answer_block(answers[i])) if answers is not None else []
             tgts.append(list(range(len(seq), len(seq) + len(ans))))
             seqs.append(seq + ans)
+        return seqs, tgts
+
+    def build_batch(
+        self,
+        questions: list[str],
+        answers: list[str] | None,
+        n_slots: int,
+        contexts: list[str] | None = None,
+        answer_ids: list[list[int]] | None = None,
+        pad_left: bool = False,
+    ) -> Batch:
+        """Token layout for each example.
+
+        n_slots > 0:  "Image:" + slots + question + answer
+        contexts:     "Description: <text>\n" first (text channel, E1)
+        answers=None: no answer tokens (for generation).
+        answer_ids:   score these exact answer tokens instead of tokenizing `answers`.
+        pad_left:     pad at the start instead of the end, for generate_batch (which appends at the
+                      end and passes explicit position ids; answer_loss assumes right padding).
+        """
+        seqs, tgts = self._sequences(questions, answers, n_slots, contexts, answer_ids)
         T = max(map(len, seqs))
         ids = torch.full((len(seqs), T), self.pad_id, dtype=torch.long)
         mask = torch.zeros((len(seqs), T), dtype=torch.long)
         slot_b, slot_t, tgt_b, tgt_t, tgt_ids = [], [], [], [], []
         for b, seq in enumerate(seqs):
+            off = T - len(seq) if pad_left else 0
             for t, tok in enumerate(seq):
                 if tok == SLOT:
                     slot_b.append(b)
-                    slot_t.append(t)
+                    slot_t.append(off + t)
                 else:
-                    ids[b, t] = tok
-            mask[b, : len(seq)] = 1
+                    ids[b, off + t] = tok
+            mask[b, off : off + len(seq)] = 1
             for t in tgts[b]:
                 tgt_b.append(b)
-                tgt_t.append(t)
+                tgt_t.append(off + t)
                 tgt_ids.append(seq[t])
 
         def lt(x):
@@ -225,6 +244,57 @@ class Reasoner(nn.Module):
                 nxt_emb = self.embed(torch.tensor([[nxt]], device=self.device))
                 out = self.lm(inputs_embeds=nxt_emb, cache=out.cache, use_cache=True)
             return self.tok.decode(generated).strip(), False, generated
+        finally:
+            self.lm.model.train(was_training)
+
+    def _newline_tokens(self) -> torch.Tensor:
+        """(vocab,) bool: tokens whose text contains a newline (the stop signal). Computed once."""
+        if not hasattr(self, "_nl"):
+            # The output layer is padded beyond the tokenizer's vocabulary; those ids never stop.
+            nl = torch.zeros(self.lm.config.vocab_size, dtype=torch.bool)
+            nl[: len(self.tok)] = torch.tensor(["\n" in self.tok.decode([i]) for i in range(len(self.tok))])
+            self._nl = nl.to(self.device)
+        return self._nl
+
+    @torch.no_grad()
+    def generate_batch(
+        self, questions: list[str], slots: torch.Tensor | None = None, contexts: list[str] | None = None,
+        max_new: int = 64,
+    ) -> list[tuple[str, bool]]:
+        """Greedy decoding for a batch, each output cut at its first newline.
+
+        Returns (text, finished) per example, as `generate` does. Left padding keeps every
+        prompt's last token at the end, where new tokens are appended.
+        """
+        was_training = self.lm.model.training
+        self.lm.model.eval()
+        try:
+            n_slots = 0 if slots is None else slots.shape[1]
+            batch = self.build_batch(questions, None, n_slots, contexts, pad_left=True)
+            emb = self._embed_with_slots(batch, slots)
+            mask = batch.attention_mask
+            # Padding positions get position ids too; they're masked out, so any value works.
+            pos = (mask.cumsum(-1) - 1).clamp(min=0)
+            out = self.lm(inputs_embeds=emb, attention_mask=mask, position_ids=pos, use_cache=True)
+            nl = self._newline_tokens()
+            done = torch.zeros(batch.n, dtype=torch.bool, device=self.device)
+            generated = []
+            for _ in range(max_new):
+                nxt = out.logits[:, -1].argmax(-1)
+                generated.append(nxt)
+                done |= nl[nxt]
+                if done.all():
+                    break
+                mask = torch.cat([mask, torch.ones_like(mask[:, :1])], 1)
+                pos = pos[:, -1:] + 1
+                out = self.lm(inputs_embeds=self.embed(nxt[:, None]), attention_mask=mask, position_ids=pos,
+                              cache=out.cache, use_cache=True)  # fmt: skip
+            toks = torch.stack(generated, 1).tolist()
+            results = []
+            for row in toks:
+                text = self.tok.decode(row)
+                results.append((text.split("\n")[0].strip(), "\n" in text))
+            return results
         finally:
             self.lm.model.train(was_training)
 

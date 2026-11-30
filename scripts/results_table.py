@@ -15,7 +15,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-TYPES = ["count", "exist", "query_color", "query_position", "query_shape", "query_size", "relation"]
+# Short column labels; question types come from the runs themselves (shapes_v1 or E2b).
+LABELS = {"know_color": "kn_col", "know_color_new": "kn_col*", "know_shape": "kn_shp", "know_shape_new": "kn_shp*"}
 
 
 def main() -> None:
@@ -39,11 +40,12 @@ def main() -> None:
         mean = sum(vals) / len(vals)
         return f"{mean:.3f}" + (f"±{(max(vals) - min(vals)) / 2:.3f}" if len(vals) > 1 else "      ")
 
+    types = sorted({t for ms in groups.values() for m in ms for t in m["splits"][args.split]["by_type"]})
     header = f"{'run':<24s}{'seeds':>6s}{'overall':>14s}{'heldout':>14s}{'shuf img':>9s}{'shuf int':>9s}  " + " ".join(
-        f"{t.removeprefix('query_')[:8]:>8s}" for t in TYPES
+        f"{LABELS.get(t, t.removeprefix('query_'))[:8]:>8s}" for t in types
     )
     print(f"split = {args.split}; mean ± half-spread across seeds; shuf img / shuf int = shuffled-image /"
-          " shuffled-intention controls")
+          " shuffled-intention controls; * = referents never seen in training (E2b)")
     print(header)
     for g, ms in groups.items():
         sp = [m["splits"][args.split] for m in ms]
@@ -55,7 +57,8 @@ def main() -> None:
 
         row = f"{g:<24s}{len(ms):>6d}{cell([s['overall'] for s in sp]):>14s}{cell(ho) if ho else '-':>14s}"
         row += f"{mean_of('shuffled_image'):>9s}{mean_of('shuffled_intent'):>9s}  "
-        row += " ".join(f"{sum(s['by_type'][t] for s in sp) / len(sp):>8.3f}" for t in TYPES)
+        row += " ".join(f"{sum(s['by_type'][t] for s in sp) / len(sp):>8.3f}" if all(t in s['by_type'] for s in sp)
+                        else f"{'-':>8s}" for t in types)  # fmt: skip
         print(row)
 
 

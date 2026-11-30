@@ -1,0 +1,12 @@
+# E1b, latent cells: as M5 (shared aligned Visualizer per K and seed, 3 QA epochs), plus LoRA on the
+# Reasoner during QA. steer: none (unsteered) or words (steered; M5's best source, and unaffected by LoRA).
+base: configs/e2_steer.yaml
+name: e1b_none_k2_s0
+steer: none
+n_slots: 2
+init_from: experiments/align_k2_s0/channel_aligned.pt
+# Reasoner adapter (identical in every E1b config; see configs/e1b_lora.yaml):
+lora_rank: 16
+lora_alpha: 32
+lora_lr: 2.0e-4
+lora_warmup: 100

@@ -22,8 +22,9 @@ def load_scenes(split: str, root: Path = DEFAULT_ROOT) -> dict[str, Scene]:
     return out
 
 
-def load_questions(split: str, root: Path = DEFAULT_ROOT) -> list[dict]:
-    with open(root / split / "questions.jsonl") as f:
+def load_questions(split: str, root: Path = DEFAULT_ROOT, name: str = "questions") -> list[dict]:
+    """name: which question set (questions = shapes_v1's, e2b_questions = E2b's; same images)."""
+    with open(root / split / f"{name}.jsonl") as f:
         return [json.loads(line) for line in f]
 
 

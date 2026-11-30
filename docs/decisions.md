@@ -121,3 +121,136 @@ Written **before** any training run. Changes after results come in must be logge
     - **Steered hidden/intent are lower at K=4/8 than at K ≤ 2** (position 0.70–0.87 vs 0.99), with larger seed spread. Not understood yet.
     - **Resumed vs continuous runs:** the "none" cell (fresh optimizer from the aligned checkpoint) matched the continuous M4 runs within 0.01 at K = 1, 2, 4, but scored 0.859 vs 0.750 at K=8. All E2 cells share the resumed path, so the comparisons stand. Absolute unsteered numbers depend somewhat on the optimizer path.
     - **Scoring:** over 54 runs, greedy-generation EM minus one-pass EM is −0.001 on average (range ±0.025 on 200-example checks; agreement 0.93–1.0). Disagreements are symmetric bf16 near-ties, not a bias, so fp32 logits aren't needed for comparisons.
+- **2026-11-29 — M6 protocol, text channel for E1 (written before any full M6 run).**
+  - **Budget: B slots = the first B object phrases**, not the plan's 4 words per slot. A phrase is 5 words ("top left: large red circle"), so a word budget would cut objects in half. B=8 always covers the whole scene (≤6 objects). A text slot takes about 7 context positions, while a latent slot takes 1 but carries 1024 floats; equal slots is not equal information in either direction.
+  - **Reader (Reasoner side).** Frozen Qwen reads `Description: <text>\n`, then config A's 8 learned prompt vectors, then the question. Nothing else is trained. The prompt vectors give it the same chance as the latent configs to learn the answer format.
+    - One reader per kind (generic, focused) × 3 seeds, trained 3 epochs on **oracle** text.
+    - The budget is sampled uniformly from {1, 2, 4, 8, all} per training example.
+    - Evaluated at every budget on oracle text and on describer text. Oracle text with no limit is **B-oracle**.
+  - **Describers (Visualizer side).** Both start from the aligned K=8 Visualizer (`align_k8_s{seed}`) plus frozen Qwen, with greedy decoding; the message is the first B phrases.
+    - generic: "Describe the image."
+    - focused: trained for the QA-stage budget (3 epochs over the training questions, gradient checkpointing for memory) to write the focused description given "Describe the image for the question: <q>".
+
+    The text sender therefore contains a frozen LLM decoder, as a real captioning tool would. The bottleneck being compared is only the message between Visualizer and Reasoner.
+  - **Pipeline mismatch is intended.** Readers train on clean oracle text and are tested on describer text, as a text-interface consumer would be.
+  - **Control.** Shuffled descriptions: another image's description at full budget, which should fall to the blind level.
+  - **How E1 is read** (the criterion itself is unchanged). At each B, compare latent with describer-written text under the seed-spread "beats" rule:
+    - unsteered: `e2_none_k{B}` vs generic text
+    - steered: `e2_words_k{B}` and `e2_intent_k{B}` vs focused text
+
+    B-oracle is the text ceiling.
+  - **Smoke-test hint (300 steps, not a result).** With perfect text and no budget limit, relation questions scored 0.54, about chance. If that holds after full training, relation failures are a Reasoner limit and not a channel limit.
+- **2026-11-29 — E2b protocol, a second test of E2 (written before any E2b run).** Motivation: the ceiling effect in M5. In shapes_v1 the question's words name the target directly, so word-embedding steering was enough. E2b uses questions where the target has to be *understood*. Question set: `e2b_questions.jsonl`, same images; generator `cfm/world/questions_e2b.py`.
+  - **`know_color` / `know_shape`.** The object is referred to through everyday knowledge, e.g. "What shape is the object that is the color of a banana?" or "What color is the object shaped like a yield sign?"
+    - Validation and test also use referents never seen in training (types `*_new`), e.g. "a lemon" or "a delta symbol". A word-embedding steering signal can't have *learned* those mappings.
+    - Referents were filtered beforehand. Each one must be named correctly by frozen Qwen3-0.6B-Base zero-shot (top choice by ≥ 0.25 logits), must not contain the answer word, and must map correctly in reality (Qwen's "snowflake → star" was dropped).
+    - So a failure on `*_new` means the steering didn't carry the LLM's knowledge, not that the LLM lacks it. Qwen gets most orange referents wrong (carrot → yellow, pumpkin → red), so orange has a single seen referent and no `*_new` questions.
+  - **`order`.** "What color is the circle that is above the star?" vs. "What color is the star that the circle is above?"
+    - Both use the same multiset of tokens (tested), so the `words` source receives *identical* input while the target differs. The two candidate objects always differ in the asked attribute.
+    - Expected for `words` at K=1: about 0.5 on `order`. Much more would point to a leak.
+  - **Data and runs.**
+    - Data: 99k train, 5k val and 10k test questions. 25% are `order`, since fewer scenes support it.
+    - Runs: sources none, words, hidden L7, intent L14. The layers are M5's choice and are not searched again.
+    - Grid: K ∈ {1, 2} × seeds {0, 1, 2}, starting from `align_k{K}_s{seed}`, 3 QA epochs (`configs/e2b_steer.yaml`).
+    - Text ceiling: B-oracle reader (full ground-truth description, 3 seeds; `configs/e2b_text.yaml`).
+  - **Criteria** ("beats" = the seed-spread rule), on `test` at K=1, for `order` and for `know_color_new` + `know_shape_new` (averaged):
+
+    | Verdict | Condition |
+    |---|---|
+    | supported | intent beats words on both |
+    | trivial | intent beats words, but hidden ≈ intent (the LLM's state matters; learned intention tokens are not needed) |
+    | weakened | intent ≈ words on both |
+
+    Results on one of the two question families only are reported as such. K=2 is reported alongside but not used for the verdict: with two slots, word steering can send both candidate objects and leave the choice to the Reasoner.
+- **2026-11-29 — E1b protocol: E1 with an adaptable Reasoner (written before any E1b run).**
+  - **Motivation.** In M6, seed 0, text beat the unsteered latent channel at K ≥ 2: 0.64 / 0.86 / 0.94 vs 0.52 / 0.55 / 0.77 at K = 2 / 4 / 8. A frozen Reasoner reads text natively but latent vectors as a foreign input. The same 8 vectors let it *describe* scenes 91% exactly, yet it answers questions from them only 77% of the time. E1b asks whether the E1 comparison changes when the Reasoner may adapt, identically in every condition. That is also the regime the Rememberer would need.
+  - **Adapter, identical in every E1b run** (`cfm/reasoner/lora.py`): LoRA on the Reasoner. Embeddings and the output layer stay frozen.
+
+    | Setting | Value |
+    |---|---|
+    | rank, alpha | 16, 32 |
+    | layers | q, k, v, o, gate, up, down projections of all 28 layers |
+    | size | ~10.1M parameters, ~1.7% of the model |
+    | init | B = 0, so training starts at the frozen model |
+    | optimizer | AdamW, lr 2e-4, weight decay 0, its own gradient clip of 1.0 |
+    | schedule | its own: 100-step warmup + cosine to 10% over the QA steps |
+    | when | QA stage only |
+
+    Every cell has exactly 4,689 QA steps (3 epochs × 100k questions / batch 64).
+
+    The channel side keeps its frozen-protocol settings (latent lr 1e-3, text and blind lr 3e-3), as in M5 and M6.
+  - **Cells.**
+
+    | Cell | Starting point | Runs |
+    |---|---|---|
+    | latent, unsteered (`e1b_none_k{K}`) | `align_k{K}_s{seed}` | K ∈ {1, 2, 4, 8} × seeds 0–2 |
+    | latent, words-steered (`e1b_words_k{K}`) | `align_k{K}_s{seed}` | K ∈ {1, 2, 4, 8} × seeds 0–2 |
+    | text readers, generic and focused (`e1b_text_{kind}`) | — | seeds 0–2 |
+    | blind + LoRA control (`e1b_blind`) | — | seeds 0–2 |
+
+    - Words is M5's best source, and its steering input (layer-0 embeddings) is unaffected by LoRA.
+    - Text readers train on oracle text and are evaluated on oracle text and on M6's unchanged describer texts at every budget.
+    - Hidden/intent steering with LoRA is *not* included: LoRA would also change the pass-1 states those sources read, which is a separate question.
+  - **Reading.**
+    1. Within E1b, apply the "beats" rule at each K: unsteered = `e1b_none` vs generic describer text; steered = `e1b_words` vs focused describer text.
+    2. Compare each pairing's latent − text gap between frozen (M5/M6) and E1b. "LoRA removes text's home-field advantage" if the gap at K ≥ 2 shrinks by more than the seed spreads.
+  - **Control.** blind + LoRA must stay near the majority baseline (0.35). Without an image, the adapter can learn only answer priors.
+- **2026-11-29 — M6 results: E1 with a frozen Qwen3-0.6B.** `test` split, 3 seeds, mean ± spread (max − min). The latent columns are M5's runs. Blind = 0.35.
+
+  | K | latent, unsteered | generic describer text | latent, words-steered | latent, intent L14 | focused describer text | focused *oracle* text |
+  |---|---|---|---|---|---|---|
+  | 1 | 0.488±0.012 | 0.504±0.008 | 0.907±0.004 | 0.900±0.007 | 0.760±0.218 | 0.917±0.007 |
+  | 2 | 0.524±0.040 | 0.634±0.006 | 0.911±0.003 | 0.916±0.053 | 0.790±0.205 | 0.970±0.004 |
+  | 4 | 0.554±0.153 | 0.846±0.030 | 0.903±0.018 | 0.852±0.126 | 0.823±0.159 | 0.987±0.001 |
+  | 8 | 0.765±0.237 | 0.918±0.042 | 0.900±0.069 | 0.860±0.104 | 0.839±0.152 | 0.995±0.001 |
+
+  B-oracle (full ground-truth description): generic reader 0.943±0.009, focused reader 0.995±0.001.
+
+  - **Unsteered: text wins.**
+    - Under the "beats" rule text wins at K = 1 (gap 0.016 vs spread 0.012, marginal), K = 2 and K = 4.
+    - At K = 8 the gap (0.153) is under the latent spread (0.237), so it is not "beats". Even so, text is ahead in every seed: 0.94 / 0.92 / 0.90 vs 0.86 / 0.82 / 0.62.
+  - **Steered: latent is ahead on test, but not by the rule, and it loses that lead on heldout.**
+    - On test, words-steered latent is ahead of the focused describer's text at every K in every seed, by 0.02–0.28. The focused describer's seed spread (0.15–0.22) keeps the rule from firing. Intent gives the same picture.
+    - On heldout, words-steered latent scores 0.799 / 0.770 / 0.758 at K = 1 / 2 / 4, against focused describer text at 0.759 / 0.792 / 0.826. At K = 2 and 4, text is ahead in seeds 0 and 1 and behind in seed 2.
+    - Perfect question-aware text beats steered latent at K = 2 (0.970 vs 0.911) and marginally at K = 1 (gap 0.010 vs spread 0.007). The steered text channel is limited by its describer, not by the text format.
+  - **Text generalizes; steered latent doesn't.**
+    - Text channels barely drop on heldout: generic 0.918 → 0.904, focused 0.839 → 0.834. The generic describer gets the first phrase exactly right 94–100% of the time on unseen color+shape combinations.
+    - Steered latent drops 0.10–0.15 (M5's observation). Discrete words compose; a steering vector for an unseen combination is out of distribution.
+  - **Controls pass.**
+    - Shuffled descriptions score 0.33 (generic) and 0.29 (focused), the blind level.
+    - Generation check: agreement 0.965–1.0.
+  - **What each channel is good at**, by question type (test):
+    - **Relation: text.**
+      - B-oracle relation: 0.77 with the generic reader, 1.00 with the focused reader (the two objects come first).
+      - Focused describer at K = 2: 0.73.
+      - Words-steered latent: 0.52 at K = 2, 0.77 at K = 8.
+      - **Correction:** the smoke-test hint (0.54) reflected undertraining. M5's caveat that relation failures "may be limits of the 0.6B Reasoner" is contradicted: the Reasoner answers relations from text, so the latent channel's ~0.5 at K ≤ 2 is a channel failure.
+    - **Count: latent, at small K.**
+      - Words-steered latent at K = 1: 0.84, against 0.59 for focused oracle text.
+      - One phrase names one object, but a count needs every match, while one latent slot can carry an aggregate. This is the one place where the "more information per slot" caveat visibly pays off.
+    - **Single-object attributes** (color, shape, size, position):
+      - Steered latent and focused oracle text both score ~1.00.
+      - The focused *describer* scores 0.66–0.92 at K = 1, because it often puts the wrong object first. Its first phrase is exact 0.83 / 0.77 / 0.52 of the time across seeds.
+  - **Describers.**
+    - **Generic** (aligned K=8 Visualizer + frozen Qwen, "Describe the image."): the full description is exact 0.90 / 0.86 / 0.67 of the time on test, yet QA from it scores 0.94 / 0.92 / 0.90. Most description errors don't matter to most questions.
+    - **Focused** (trained 3 epochs): the full description is exact 0.70 / 0.62 / 0.43 of the time; QA scores 0.90 / 0.88 / 0.74.
+    - Both follow the seed's alignment quality.
+    - At full budget, generic text beats focused text (0.918 vs 0.839). Asking frozen Qwen to *pick out* the relevant object from 8 unsteered latent slots is harder than transcribing them all. That is the same weakness the unsteered latent channel has.
+  - **Same Visualizer, read two ways.** At K = 8, each seed's unsteered latent run and its generic describer start from the same aligned Visualizer.
+    - Decoding the slots to text and answering from that text: 0.94 / 0.92 / 0.90.
+    - Feeding the slots straight to the frozen Reasoner: 0.86 / 0.82 / 0.62.
+    - The information is in the slots, but the frozen Reasoner reasons better over its own words. That is E1b's motivation.
+  - **Verdict: E1 is not supported with a frozen Reasoner.**
+    - Text beats unsteered latent.
+    - Steered latent stays ahead of a learned question-aware describer on test (not significant by the rule) but not on heldout.
+    - A perfect question-aware description would beat steered latent.
+  - **Caveats on the verdict:**
+    - Equal slots is not equal information: a text slot takes ~7 positions, a latent slot is 1024 floats.
+    - The world is discrete and lossless, which favors text.
+    - The Reasoner is frozen and native to text. E1b tests that last point.
+- **2026-11-29 — E1b amendment (after M6 results, before any E1b run): reporting only, the verdict rule is unchanged.**
+  - M6's focused describer has a seed spread of 0.15–0.22, which comes from alignment quality, not from the channel. The steered "beats" test can therefore hardly fire.
+  - E1b also reports, descriptively:
+    - per-seed results for each pairing, with the number of seeds in which latent is ahead
+    - test and heldout separately
+    - the K = 8 same-Visualizer comparison (latent run vs its generic describer's text, per seed)

@@ -1,0 +1,10 @@
+# E1b control: no image, LoRA on the Reasoner. With nothing to read, the adapter can only learn answer
+# priors, so this should stay at the majority baseline (~0.35). Same 3 epochs = 4,689 LoRA steps as every cell.
+base: configs/a_blind.yaml
+name: e1b_blind_s0
+epochs: 3
+# Reasoner adapter (identical in every E1b config; see configs/e1b_lora.yaml):
+lora_rank: 16
+lora_alpha: 32
+lora_lr: 2.0e-4
+lora_warmup: 100

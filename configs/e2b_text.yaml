@@ -1,0 +1,9 @@
+# E2b text ceiling (B-oracle): the Reasoner reads the full ground-truth scene description, then answers the
+# E2b question. Shows whether frozen Qwen3-0.6B can resolve the referents and word order when it reads text.
+base: configs/b_text.yaml
+name: b_text_e2b_s0
+questions: e2b_questions
+final_splits: [val, test]
+text: generic
+text_budgets: [0]
+describer_texts: null

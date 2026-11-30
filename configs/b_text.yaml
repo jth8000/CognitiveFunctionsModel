@@ -1,0 +1,10 @@
+# M6 (E1): text channel. The Reasoner reads "Description: <text>" before the question: oracle text while
+# training; oracle and describer-written text at evaluation. It keeps config A's 8 learned prompt vectors, so it
+# can learn the answer format like the latent configs do. A budget (objects per message) is sampled per example,
+# and the final evaluation covers every budget.
+base: configs/a_blind.yaml
+name: b_text_generic_s0
+text: generic  # generic | focused
+text_budgets: [1, 2, 4, 8, 0]
+epochs: 3
+describer_texts: experiments/describer_generic_s0
