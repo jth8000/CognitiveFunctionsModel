@@ -254,3 +254,44 @@ Written **before** any training run. Changes after results come in must be logge
     - per-seed results for each pairing, with the number of seeds in which latent is ahead
     - test and heldout separately
     - the K = 8 same-Visualizer comparison (latent run vs its generic describer's text, per seed)
+- **2026-11-30 — E2b hang and a stall watchdog (operational, no effect on results).**
+  - What happened: `b_text_e2b_s2` (B-oracle reader, seed 2) stopped right after step 500 and sat for 16 h. PyTorch's backward worker thread spun at 100% CPU with the GPU idle and the main thread waiting on it. Seeds 0 and 1 of the same config had finished normally in ~30 min each.
+  - The cause is unknown. No driver error was visible without root, and debuggers can't attach (ptrace is restricted).
+  - Fix:
+    - `scripts/run_sweep.py` now watches each run. After 30 min with no log output, it sends SIGUSR1, which makes `cfm/train.py` dump every thread's Python stack into the run's log. It then kills the run and retries once. A second stall marks the run failed, and the sweep moves on.
+    - Normal runs log every ~3 min; the longest quiet stretch is the final evaluation, ~7 min.
+  - The run was killed and is re-run from scratch with the same seed. If the hang is data-dependent, it will recur at the same step, and the stack dump will show where.
+- **2026-11-30 — Cause of the E2b hang: the machine suspended mid-run.**
+  - The desktop suspends after 15 idle minutes on AC power. The system journal shows a suspend for each incident:
+    - Nov 29, 21:01–21:03, a few minutes after `b_text_e2b_s2`'s last log line (20:59). After the resume the GPU never finished the job's pending work, and the process spun for 16 h.
+    - Nov 30, 13:49–18:47, during the first rerun. The watchdog had no chance to fire while the machine slept. It fired 19 s after the resume, and the retry then finished normally in 29 min.
+  - Fix: `run_grid` now holds a systemd sleep-inhibitor lock (`systemd-inhibit --what=sleep --mode=block`) for the whole sweep and releases it when the sweep ends. No power settings were changed. The running E2b → E1b chain got the same lock by hand.
+  - The watchdog stays as a second line of defense.
+  - No result is affected: the stalled attempts were discarded, and every run in the sweeps finished cleanly from scratch.
+- **2026-11-30 — E2b results: a second test of E2 on Qwen3-0.6B.** `test` split, 3 seeds, mean ± spread (max − min). "new" = mean of `know_color_new` and `know_shape_new` (referents never seen in training).
+
+  | K=1 | overall | know (seen referents) | new | order | shuffled image | shuffled intention |
+  |---|---|---|---|---|---|---|
+  | none | 0.542±0.044 | 0.59 / 0.56 | 0.561±0.042 | 0.440±0.016 | 0.277 | — |
+  | words | 0.764±0.014 | 1.00 / 1.00 | 0.613±0.050 | 0.594±0.062 | 0.278 | 0.258 |
+  | hidden L7 | **0.868±0.012** | 1.00 / 1.00 | **0.670±0.031** | **0.999±0.001** | 0.281 | 0.265 |
+  | intent L14 | 0.857±0.021 | 1.00 / 1.00 | 0.643±0.052 | **1.000±0.000** | 0.283 | 0.298 |
+  | B-oracle text (full description) | 0.856±0.008 | 0.997 / 0.995 | 0.645 | 0.999 | 0.274 (shuffled text) | — |
+
+  At K=2: words order 0.838±0.328 (one seed found how to send both candidates); hidden and intent stay at 1.00 on order; "new" is 0.58–0.68 for every steered source. Validation gives the same picture.
+  - **Verdict, per family (as pre-registered):**
+    - **`order`: "trivial".** Intent beats words by 0.41, far beyond the spreads. Pooled hidden states match intent (0.999 vs 1.000), so learned intention tokens aren't needed. Steering from the LLM's internal state is what solves it: the words source gets identical input for both phrasings and stays near chance.
+    - **`know_*_new`: "weakened".** Intent ≈ words (0.643 vs 0.613; the gap of 0.030 is under the spread of 0.052).
+  - **Caveat on `know_*_new`: the range is compressed.**
+    - A perfect full text description gets only 0.645 on these questions, and the unsteered channel already gets 0.561.
+    - The frozen Reasoner names the referent's color zero-shot (the referent filter), but it uses that knowledge inside a question only about two-thirds of the time.
+    - With only ~0.1 between floor and ceiling, this family cannot separate the sources. That is a limit of the 0.6B Reasoner, not evidence about steering.
+  - **`order` is not a leak for words.** Words scores 0.59, not 0.50, at K=1. One latent slot (1024 floats) can carry both candidate objects, and the Reasoner then picks by word order. The steering vector itself is identical for both phrasings (tested).
+  - **Controls pass.**
+    - Shuffled image: 0.28, the question-only level for these types.
+    - Shuffled intention: 0.26–0.30 at K=1, at or below that level. Steering from the wrong question misdirects.
+  - **Observation for E1 (not pre-registered):** on E2b questions, **one** slot steered by the LLM's state (hidden 0.868, intent 0.857) matches the **full perfect text description** (0.856), on every type. Words-steered (0.764) does not.
+  - **Reading across M5 and E2b:**
+    - When the question's words name the target, words-steering is enough (M5).
+    - When the target must be understood from word order, steering from the Reasoner's internal state succeeds where words fail (1.00 vs 0.59).
+    - A cheap pooled readout of the Reasoner's hidden states carries that state as well as learned intention tokens do. The broad E2 claim, that the Reasoner's understanding should steer perception, is supported on `order`. The specific mechanism, learned intention tokens, adds nothing over the pooled readout at this scale.

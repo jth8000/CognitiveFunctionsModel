@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import faulthandler
 import json
 import math
 import random
+import signal
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -406,6 +408,9 @@ def train(cfg: Config) -> dict:
 
 
 def main() -> None:
+    # `kill -USR1 <pid>` prints every thread's Python stack to stderr without stopping the run;
+    # the sweep's stall watchdog uses it before killing a hung run (docs/decisions.md, E2b hang).
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     p = argparse.ArgumentParser()
     p.add_argument("config")
     p.add_argument("--set", nargs="*", default=[], help="override config values, e.g. --set seed=1 lr=1e-3")
